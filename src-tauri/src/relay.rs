@@ -1090,9 +1090,14 @@ mod tests {
             }
             fn session_account(&self, session: &str) -> Option<String> {
                 let kept = std::fs::read_to_string(std::env::var("CLYDE_KEPT_FILE").ok()?).ok()?;
-                kept.lines().any(|l| l.trim() == session).then(|| "kept".to_string())
+                kept.lines()
+                    .any(|l| l.trim() == session)
+                    .then(|| "kept".to_string())
             }
-            fn account_token<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(String, Option<String>)>> {
+            fn account_token<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> BoxFuture<'a, Result<(String, Option<String>)>> {
                 Box::pin(async {
                     Ok((
                         std::env::var("CLYDE_KEPT_TOKEN")?,
@@ -1104,7 +1109,9 @@ mod tests {
                 std::env::var("CLYDE_UPSTREAM").unwrap()
             }
         }
-        start(reqwest::Client::new(), Arc::new(Harness)).await.unwrap();
+        start(reqwest::Client::new(), Arc::new(Harness))
+            .await
+            .unwrap();
         tokio::time::sleep(std::time::Duration::from_secs(240)).await;
     }
 }
