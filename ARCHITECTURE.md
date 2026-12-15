@@ -32,6 +32,25 @@ account — whether or not Clyde is running.
 > so the UI can say exactly that. An earlier design used a localhost proxy to
 > switch per-request; it was removed in favor of this simpler, proxy-free
 > approach.
+>
+> **Session owners (Claude Code 2.1.341+).** Claude Code now records the login
+> each session started on (a `session-owner` transcript row) and, behind the
+> server-side flag `tengu_serene_hammock`, stops a session whose login changed:
+> "This session belongs to another account, so nothing was sent. Send a message
+> to choose which account to use." Left alone, every running session halts at
+> the next request after a switch. With **Settings → Sessions → Keep running
+> sessions going after a switch** (on by default) Clyde uses Claude Code's own
+> two levers (`Core::sync_session_follow`, at startup, before every switch and
+> when the setting changes): `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` in
+> `settings.json`'s env, which a session reads when it first checks its owner
+> (so it reaches sessions started after it, and provider switches, which can't
+> be remembered); and `approvedAccountMoves` in the global config — the keys the
+> dialog's "switch without asking from now on" writes,
+> `login:<accountUuid>:<orgUuid>>login:<accountUuid>:<orgUuid>`, one per
+> direction — for every pair of Clyde's accounts, which is checked on every
+> request and so also reaches sessions that were already running. Turning the
+> setting off removes only the env key; approvals stay, since some may be the
+> user's own.
 
 ## Rust modules (`src-tauri/src`)
 
@@ -172,7 +191,9 @@ engineered from the binary:
   redirect `https://platform.claude.com/oauth/code/callback`, token exchange at
   `https://platform.claude.com/v1/oauth/token`;
 - the query is **form-encoded** (`reqwest::Url::parse_with_params`), the full
-  6-scope set is requested, and the PKCE **`state` is 32 bytes** — a short state,
+  scope set Claude Code itself requests is asked for, in its order (9 scopes as
+  of 2.1.346: the earlier six plus `user:plugins user:privacy_consents:write
+  org:desktop_config`), and the PKCE **`state` is 32 bytes** — a short state,
   raw-colon encoding, the wrong host, or a scope subset each makes the grant fail
   with a generic "Invalid request format";
 - since Claude's access tokens are opaque, an account's email + plan come from
@@ -259,7 +280,41 @@ pins hold. Unpinning removes the keys from the folder and makes sure the user
 env names every key (blank on Claude), since a deleted key wouldn't reach a
 running session.
 
-The relay (`relay.rs`, paths `/<provider>/…`, optional `/@<model>/`):
+Session pins (one running session kept on a Claude account): settings can't
+target one process, but every request carries its session's id
+(`x-claude-code-session-id`, the same id as `~/.claude/sessions/<pid>.json`;
+verified on 2.1.346). While a folder holds a kept session, its local settings
+point `ANTHROPIC_BASE_URL` at the relay's `/anthropic/` (with the provider keys
+blanked, as for a Claude pin) and set `_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL=1`,
+Claude Code's own switch for treating a base URL as Anthropic. With it a routed
+session keeps the full first-party request (beta set, tool search, extended
+cache; only its `thread` and `data_flow` bookkeeping fields drop); without it
+Claude Code falls back to custom-endpoint mode, which still works. Only
+Messages requests go to the base URL; profile, usage and the rest stay direct.
+Pins live in `routing.json` keyed by pid plus start time (so a reused pid isn't
+taken for the session), are pruned when the process ends (every poll, and while
+the Sessions page lists sessions), and the folder goes back to its own pin or to
+nothing. `route_folder` is the one writer of a folder's state; `on_exit` takes
+routed folders off the relay and startup puts them back. A folder pinned to a
+provider can't hold kept sessions (its sessions' model names are the
+provider's). The key is in `provider::ENV_KEYS`, so every provider route and
+Claude pin writes it blank and a session moved on to a provider stops treating
+it as Anthropic.
+
+Logins: Clyde renews or replaces the login in Claude Code's keychain only under
+Claude Code's own renewal lock (`~/.claude/.oauth_refresh.lock`, a
+proper-lockfile directory, stale after 60 s), and first takes any renewal a
+session already made, so the two never send the same single-use refresh token.
+A refresh refused with 400/401/403 means the login is gone ("Signed out — sign in
+again"); anything else is retried ("Couldn't renew the login; retrying"). The
+account a keychain login belongs to is read from `claudeAiOauth.accountUuid`
+first, then the config's email. Logs: `~/Library/Logs/Clyde/clyde.log` (never a
+token).
+
+The relay (`relay.rs`, paths `/<provider>/…`, optional `/@<model>/`; and
+`/anthropic/…`, which sends a kept session's requests to Anthropic with its
+account's token and `metadata.user_id` naming that account, and passes every
+other session's through untouched):
 - drops unsupported content blocks (`tool_addition`: Kimi answers `400 Invalid
   request`, found by capturing and bisecting a real request) and empty messages;
 - maps model names the provider doesn't serve to its chosen model, strips `[1m]`;

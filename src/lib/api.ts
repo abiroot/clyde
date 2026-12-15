@@ -85,6 +85,10 @@ export const api = {
   setFolderPin: (folder: string, target: Target | null) =>
     invoke<RoutingView>("set_folder_pin", { folder, target }),
 
+  /** Keep one running session on a Claude account (`null`: follow again). */
+  setSessionAccount: (pid: number, account: string | null) =>
+    invoke<RoutingView>("set_session_account", { pid, account }),
+
   installCommands: () => invoke<RoutingView>("install_commands"),
 
   renameAccount: (id: string, label: string) =>

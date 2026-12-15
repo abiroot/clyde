@@ -56,6 +56,8 @@ pub struct Core {
     routing: RwLock<routing::Prefs>,
     /// `settings.json`'s last seen modification time, for the `/model` watch.
     settings_seen: std::sync::Mutex<Option<std::time::SystemTime>>,
+    /// Claude Code session id → process id, for the relay (see `session_pid`).
+    session_ids: RwLock<HashMap<String, u32>>,
 }
 
 struct CoreState {
@@ -118,6 +120,7 @@ impl Core {
             catalog_read_at: RwLock::new(HashMap::new()),
             routing: RwLock::new(routing::Prefs::default()),
             settings_seen: std::sync::Mutex::new(None),
+            session_ids: RwLock::new(HashMap::new()),
             state: RwLock::new(CoreState {
                 accounts,
                 usage: HashMap::new(),
@@ -155,9 +158,46 @@ impl Core {
         if let Some(dir) = self.data_dir.read().unwrap().as_ref() {
             settings::save(dir, &new)?;
         }
-        *self.prefs.write().unwrap() = new.clone();
+        let follow_changed = {
+            let mut prefs = self.prefs.write().unwrap();
+            let changed = prefs.sessions_follow_switch != new.sessions_follow_switch;
+            *prefs = new.clone();
+            changed
+        };
+        if follow_changed {
+            self.sync_session_follow();
+        }
         self.update_tray_readout();
         Ok(new)
+    }
+
+    /// Let running `claude` sessions carry on after a switch (Settings →
+    /// Sessions). Claude Code 2.1.341+ otherwise stops a session whose login
+    /// changed: "This session belongs to another account, so nothing was
+    /// sent". On: the dialog's env switch in `settings.json`, plus every move
+    /// between Clyde's accounts approved the way the dialog's "don't ask again"
+    /// records it. Off: only the env switch goes; approvals stay (they may be
+    /// the user's own). Idempotent — writes only what's missing.
+    pub fn sync_session_follow(&self) {
+        let on = self.prefs.read().unwrap().sessions_follow_switch;
+        if let Err(e) = claude_sync::set_account_dialog_off(on) {
+            tracing::warn!("couldn't update the account dialog switch in settings.json: {e:#}");
+        }
+        if !on {
+            return;
+        }
+        let logins: Vec<(String, String)> = {
+            let s = self.state.read().unwrap();
+            s.accounts
+                .iter()
+                .filter_map(claude_sync::login_identity)
+                .collect()
+        };
+        match claude_sync::approve_account_moves(&logins) {
+            Ok(true) => tracing::info!("approved account moves for {} logins", logins.len()),
+            Ok(false) => {}
+            Err(e) => tracing::warn!("couldn't approve account moves in .claude.json: {e:#}"),
+        }
     }
 
     /// An account's usage history since `since` (ms).
@@ -309,6 +349,7 @@ impl Core {
             }
             vault::save_accounts(&s.accounts)?;
         }
+        self.drop_session_pins(|p| p.account == id);
         self.emit();
         Ok(())
     }
@@ -339,12 +380,8 @@ impl Core {
     /// write it into Claude Code's keychain + `.claude.json`. Takes effect for
     /// the next `claude` run.
     pub async fn set_active(&self, id: &str) -> Result<()> {
-        // Pull the live keychain credential back into whichever stored account
-        // it belongs to — Claude Code may have rotated it since we wrote it,
-        // and the rotation would be lost once we overwrite the slot.
-        self.adopt_active_slot();
-
         if let Some(p) = Provider::from_id(id) {
+            self.adopt_active_slot();
             // The keychain slot stays on the last Claude account: Claude Code
             // still uses it for claude.ai services, sessions pinned to Claude
             // keep running on it, and switching back is then just a matter of
@@ -373,9 +410,13 @@ impl Core {
                 tracing::warn!(
                     "pre-switch refresh failed; switching with the current token: {e:#}"
                 );
+            } else if oauth::login_refused(&e) {
+                return Err(e.context(
+                    "this account's saved login no longer works: sign in to it again (its … menu, Sign in again)",
+                ));
             } else {
                 return Err(e.context(
-                    "couldn't refresh this account's token — its saved login may have expired; remove the account and add it again",
+                    "couldn't renew this account's login right now; try again in a moment",
                 ));
             }
         }
@@ -383,8 +424,21 @@ impl Core {
         let account = self
             .account(id)
             .ok_or_else(|| anyhow!("unknown account {id}"))?;
-        claude_sync::activate(&account)
-            .context("writing the account into Claude Code's keychain")?;
+        // Before the switch lands, so no running session stops at it.
+        self.sync_session_follow();
+        {
+            // From reading the outgoing login to writing the new one, hold
+            // Claude Code's renewal lock: a session renewing the outgoing login
+            // in between would have its renewal thrown away (the keychain no
+            // longer holds what it renewed), and our copy would be spent.
+            let _lock = claude_sync::lock_login().await;
+            // Pull the live keychain credential back into whichever stored
+            // account it belongs to — Claude Code may have rotated it since we
+            // wrote it, and the rotation would be lost once we overwrite it.
+            self.adopt_active_slot();
+            claude_sync::activate(&account)
+                .context("writing the account into Claude Code's keychain")?;
+        }
         // Leaving a provider: blank its env so running sessions drop back to
         // the keychain login (deleting the keys wouldn't reach them).
         if routing::global_provider().is_some() {
@@ -682,17 +736,18 @@ impl Core {
                 }
             }
         }
-        let pins = self.routing.read().unwrap().folder_pins.clone();
-        for (folder, target) in pins {
-            let res = match target.provider() {
-                Some(p) if self.provider_key(p).is_some() => self.with_route(p, |r| {
-                    routing::pin_folder(std::path::Path::new(&folder), Some(r), relay)
-                }),
-                Some(_) => continue,
-                None => routing::pin_folder(std::path::Path::new(&folder), None, relay),
-            };
-            if let Err(e) = res {
-                tracing::warn!("couldn't update the pin for {folder}: {e:#}");
+        let folders: std::collections::BTreeSet<String> = {
+            let prefs = self.routing.read().unwrap();
+            prefs
+                .folder_pins
+                .keys()
+                .cloned()
+                .chain(prefs.session_pins.values().map(|p| p.folder.clone()))
+                .collect()
+        };
+        for folder in folders {
+            if let Err(e) = self.route_folder(&folder) {
+                tracing::warn!("couldn't update the routing for {folder}: {e:#}");
             }
         }
         for t in Target::ALL {
@@ -812,49 +867,225 @@ impl Core {
         if !path.is_absolute() || !path.is_dir() {
             anyhow::bail!("{folder} isn't a folder");
         }
-        let relay = self.relay_up();
-        match target {
-            Some(t) => {
-                match t.provider() {
-                    Some(p) => {
-                        if self.provider_key(p).is_none() {
-                            anyhow::bail!("{} isn't connected", p.label());
-                        }
-                        self.with_route(p, |r| routing::pin_folder(path, Some(r), relay))?;
-                    }
-                    None => routing::pin_folder(path, None, relay)?,
-                }
-                self.routing
-                    .write()
-                    .unwrap()
-                    .folder_pins
-                    .insert(folder.to_string(), t);
+        if let Some(p) = target.and_then(Target::provider) {
+            if self.provider_key(p).is_none() {
+                anyhow::bail!("{} isn't connected", p.label());
             }
-            None => {
-                routing::unpin_folder(path)?;
-                self.routing.write().unwrap().folder_pins.remove(folder);
-                // A key that's simply gone doesn't reach a running session:
-                // make sure the user's env names every one, blank on Claude.
-                if routing::global_provider().is_none() {
-                    claude_sync::edit_settings_env(|env| {
-                        let mut changed = false;
-                        for k in crate::provider::ENV_KEYS {
-                            if !env.contains_key(*k) {
-                                env.insert(
-                                    (*k).to_string(),
-                                    serde_json::Value::String(String::new()),
-                                );
-                                changed = true;
-                            }
-                        }
-                        changed
-                    })?;
-                }
+        }
+        {
+            let mut prefs = self.routing.write().unwrap();
+            match target {
+                Some(t) => prefs.folder_pins.insert(folder.to_string(), t),
+                None => prefs.folder_pins.remove(folder),
+            };
+            // A provider for the whole folder replaces any session's account there.
+            if target.and_then(Target::provider).is_some() {
+                prefs.session_pins.retain(|_, p| p.folder != folder);
             }
         }
         self.save_routing();
+        self.route_folder(folder)?;
         self.sync_pin_picker();
         Ok(())
+    }
+
+    /// Write `folder`'s local settings for its pins as they stand: through the
+    /// relay by session while a session there is kept on an account (and the
+    /// relay is up), else the folder's own pin, else nothing of Clyde's.
+    fn route_folder(&self, folder: &str) -> Result<()> {
+        let path = std::path::Path::new(folder);
+        let relay = self.relay_up();
+        let kept = self
+            .routing
+            .read()
+            .unwrap()
+            .session_pins
+            .values()
+            .any(|p| p.folder == folder);
+        let pin = self.folder_pins().get(folder).copied();
+        if kept && relay && pin.and_then(Target::provider).is_none() {
+            return routing::route_folder_sessions(path, &crate::relay::anthropic_url());
+        }
+        match pin {
+            Some(t) => match t.provider() {
+                Some(p) if self.provider_key(p).is_some() => {
+                    self.with_route(p, |r| routing::pin_folder(path, Some(r), relay))?
+                }
+                Some(_) => {}
+                None => routing::pin_folder(path, None, relay)?,
+            },
+            None => {
+                // The user's env first: then the folder's keys going away
+                // hands running sessions there a value, never nothing.
+                self.name_every_key_in_user_env()?;
+                routing::unpin_folder(path)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A key that's simply gone from a folder's settings doesn't reach a
+    /// running session there (it keeps the value it had): make sure the
+    /// user's env names every key Clyde sets, blank on Claude. On a provider
+    /// the route already names them all.
+    fn name_every_key_in_user_env(&self) -> Result<()> {
+        if routing::global_provider().is_some() {
+            return Ok(());
+        }
+        claude_sync::edit_settings_env(|env| {
+            let mut changed = false;
+            for k in crate::provider::ENV_KEYS {
+                if !env.contains_key(*k) {
+                    env.insert((*k).to_string(), serde_json::Value::String(String::new()));
+                    changed = true;
+                }
+            }
+            changed
+        })?;
+        Ok(())
+    }
+
+    // ---- sessions kept on an account ----------------------------------------
+
+    /// Keep one running session on a Claude account whatever Clyde's choice
+    /// (auto-switch included), or let it follow again with `None`. Applies
+    /// within seconds; other sessions in its folder are unaffected.
+    pub fn set_session_account(&self, pid: u32, account: Option<&str>) -> Result<()> {
+        let session = crate::sessions::list()
+            .into_iter()
+            .find(|s| s.pid == pid)
+            .ok_or_else(|| anyhow!("that session isn't running any more"))?;
+        let folder = session
+            .cwd
+            .clone()
+            .ok_or_else(|| anyhow!("couldn't tell which folder that session runs in"))?;
+        match account {
+            None => {
+                self.routing.write().unwrap().session_pins.remove(&pid);
+            }
+            Some(id) => {
+                if session.config_dir.is_some() {
+                    anyhow::bail!("that session has its own login (CLAUDE_CONFIG_DIR)");
+                }
+                if session.pin.is_some() {
+                    anyhow::bail!(
+                        "that session was started with a launch command, which sets where it goes"
+                    );
+                }
+                let account = self
+                    .account(id)
+                    .ok_or_else(|| anyhow!("{id} isn't one of Clyde's Claude accounts"))?;
+                if let Some(p) = self.folder_pins().get(&folder).and_then(|t| t.provider()) {
+                    anyhow::bail!(
+                        "every session in this folder goes to {}: set the folder to Claude or Clyde's choice first",
+                        p.label()
+                    );
+                }
+                if !self.relay_up() {
+                    anyhow::bail!(
+                        "Clyde's relay isn't running, so a session can't be kept on an account"
+                    );
+                }
+                let started = (now_ms() / 1000) as u64 - session.running_secs.unwrap_or(0);
+                self.routing.write().unwrap().session_pins.insert(
+                    pid,
+                    routing::SessionPin {
+                        account: account.id,
+                        folder: folder.clone(),
+                        started,
+                    },
+                );
+            }
+        }
+        self.save_routing();
+        self.route_folder(&folder)
+    }
+
+    /// Running session (pid) → the Claude account it's kept on.
+    pub fn session_accounts(&self) -> std::collections::BTreeMap<u32, String> {
+        self.routing
+            .read()
+            .unwrap()
+            .session_pins
+            .iter()
+            .map(|(pid, p)| (*pid, p.account.clone()))
+            .collect()
+    }
+
+    /// Forget the pins `gone` selects and put their folders back.
+    fn drop_session_pins(&self, gone: impl Fn(&routing::SessionPin) -> bool) {
+        let folders: std::collections::BTreeSet<String> = {
+            let mut prefs = self.routing.write().unwrap();
+            let folders = prefs
+                .session_pins
+                .values()
+                .filter(|p| gone(p))
+                .map(|p| p.folder.clone())
+                .collect();
+            prefs.session_pins.retain(|_, p| !gone(p));
+            folders
+        };
+        if folders.is_empty() {
+            return;
+        }
+        self.save_routing();
+        for f in folders {
+            if let Err(e) = self.route_folder(&f) {
+                tracing::warn!("couldn't put {f} back after its sessions ended: {e:#}");
+            }
+        }
+    }
+
+    /// Forget pins on sessions that ended, or whose pid now belongs to a later
+    /// process, and put their folders back.
+    pub fn prune_session_pins(&self, running: &[crate::sessions::Session]) {
+        let pins = self.routing.read().unwrap().session_pins.clone();
+        let running: Vec<(u32, Option<u64>)> =
+            running.iter().map(|s| (s.pid, s.running_secs)).collect();
+        let ended = routing::ended_session_pins(&pins, &running, (now_ms() / 1000) as u64);
+        if ended.is_empty() {
+            return;
+        }
+        let gone: Vec<routing::SessionPin> = ended
+            .iter()
+            .filter_map(|pid| pins.get(pid).cloned())
+            .collect();
+        self.drop_session_pins(|p| gone.contains(p));
+    }
+
+    /// Bring folders routed by session in line with what's running now (at
+    /// startup, and every poll).
+    pub fn sync_session_routes(&self) {
+        if self.routing.read().unwrap().session_pins.is_empty() {
+            return;
+        }
+        self.prune_session_pins(&crate::sessions::list());
+        let folders: std::collections::BTreeSet<String> = self
+            .routing
+            .read()
+            .unwrap()
+            .session_pins
+            .values()
+            .map(|p| p.folder.clone())
+            .collect();
+        for f in folders {
+            if let Err(e) = self.route_folder(&f) {
+                tracing::warn!("couldn't route the sessions in {f}: {e:#}");
+            }
+        }
+    }
+
+    /// A Claude Code session's process, by the session id its requests carry.
+    /// The records are re-read whenever an id isn't known yet (a new session,
+    /// or `/clear` giving one a new id).
+    fn session_pid(&self, session_id: &str) -> Option<u32> {
+        if let Some(pid) = self.session_ids.read().unwrap().get(session_id) {
+            return Some(*pid);
+        }
+        let fresh = claude_sync::session_pids();
+        let pid = fresh.get(session_id).copied();
+        *self.session_ids.write().unwrap() = fresh;
+        pid
     }
 
     pub fn folder_pins(&self) -> std::collections::BTreeMap<String, Target> {
@@ -1108,10 +1339,12 @@ impl Core {
     /// accounts. Returns the matched account's id.
     fn adopt_active_slot(&self) -> Option<String> {
         let live = claude_sync::read_active_credential()?;
+        let login_uuid = claude_sync::read_active_login_uuid();
         let email = claude_sync::read_active_identity_email();
 
         let (id, repair) = {
             let mut s = self.state.write().unwrap();
+            let uuid_of = |a: &Account| claude_sync::login_identity(a).map(|(u, _)| u);
             let idx = s
                 .accounts
                 .iter()
@@ -1121,10 +1354,25 @@ impl Core {
                         || a.credential.access_token == live.access_token
                 })
                 .or_else(|| {
-                    let email = email.as_deref()?;
+                    // The login names its account (Claude Code 2.1.341+): trust
+                    // that over the config's email, which another writer may
+                    // have left behind. Email only for accounts without a uuid.
+                    let email = email.as_deref();
+                    if let Some(uuid) = login_uuid.as_deref() {
+                        if let Some(i) = s
+                            .accounts
+                            .iter()
+                            .position(|a| uuid_of(a).as_deref() == Some(uuid))
+                        {
+                            return Some(i);
+                        }
+                        return s.accounts.iter().position(|a| {
+                            uuid_of(a).is_none() && email.is_some() && a.email.as_deref() == email
+                        });
+                    }
                     s.accounts
                         .iter()
-                        .position(|a| a.email.as_deref() == Some(email))
+                        .position(|a| email.is_some() && a.email.as_deref() == email)
                 })?;
 
             let mut repair = None;
@@ -1367,6 +1615,19 @@ impl Core {
         self.emit();
     }
 
+    /// Log a failed usage read once per change of reason, with the full error
+    /// (what Anthropic answered, never a token), so a login that stops working
+    /// leaves a trail in the log file.
+    fn log_usage_error(&self, account_id: &str, e: &anyhow::Error) {
+        let short = short_error(e);
+        let changed = self.state.read().unwrap().usage_errors.get(account_id) != Some(&short);
+        if changed && (short == SIGNED_OUT || short == RENEW_RETRYING) {
+            tracing::warn!("usage read for {account_id} failed: {e:#}");
+        } else {
+            tracing::debug!("usage fetch failed for {account_id}: {e:#}");
+        }
+    }
+
     /// Probe every account's live usage with a tiny request, so the gauges fill
     /// even when no traffic is flowing.
     pub async fn poll_usage(&self) {
@@ -1396,11 +1657,12 @@ impl Core {
         for id in ids {
             self.backfill_identity(&id).await;
             if let Err(e) = self.fetch_account_usage(&id).await {
-                tracing::debug!("usage fetch failed for {id}: {e:#}");
+                self.log_usage_error(&id, &e);
                 self.record_usage_error(&id, short_error(&e));
             }
         }
         self.poll_providers().await;
+        self.sync_session_routes();
 
         // The backfill may have just learned the active account's uuid, which
         // startup didn't have to write into Claude Code's config.
@@ -1502,14 +1764,27 @@ impl Core {
 
         // Slow path: serialize refreshes so concurrent requests don't stampede.
         let _guard = self.refresh_lock.lock().await;
+
+        // The login in Claude Code's keychain (whatever Clyde's choice says —
+        // with a provider chosen it still holds the last Claude account) is
+        // renewed by running sessions too. Renew it only under their lock, and
+        // only after taking any renewal they already made: sending a refresh
+        // token a session has spent gets refused, and can end its login.
+        let is_active = self.adopt_active_slot().as_deref() == Some(account_id);
+        let _login_lock = if is_active {
+            let lock = claude_sync::lock_login().await;
+            self.adopt_active_slot();
+            lock
+        } else {
+            None
+        };
+
         let Some(cred) = self.credential(account_id) else {
             return Err(anyhow!("unknown account {account_id}"));
         };
         if !cred.is_stale(now_ms(), REFRESH_SKEW_MS) {
             return Ok(cred.access_token); // someone else refreshed
         }
-
-        let is_active = self.is_active(account_id);
         let mut prev = cred;
         let refreshed = match oauth::refresh(&self.http, &prev.refresh_token, &prev.scopes).await {
             Ok(r) => r,
@@ -1552,10 +1827,6 @@ impl Core {
         Ok(token)
     }
 
-    fn is_active(&self, id: &str) -> bool {
-        self.state.read().unwrap().active_id.as_deref() == Some(id)
-    }
-
     fn credential(&self, account_id: &str) -> Option<Credential> {
         let s = self.state.read().unwrap();
         s.accounts
@@ -1582,7 +1853,7 @@ fn candidate<'a>(s: &'a CoreState, id: &'a str) -> Candidate<'a> {
         healthy: !s
             .usage_errors
             .get(id)
-            .is_some_and(|e| e.contains("refresh") || e.contains("Signed out")),
+            .is_some_and(|e| e == SIGNED_OUT || e == RENEW_RETRYING),
     }
 }
 
@@ -1600,15 +1871,24 @@ pub fn tightest(u: &UsageSnapshot) -> Option<f64> {
         .reduce(f64::max)
 }
 
+/// Shown for an account whose saved login no longer works; the UI offers
+/// "Sign in again" on it.
+pub const SIGNED_OUT: &str = "Signed out — sign in again";
+/// Shown while the login couldn't be renewed for a passing reason.
+pub const RENEW_RETRYING: &str = "Couldn't renew the login; retrying";
+
 /// A one-line, user-facing reason for a failed usage read.
 fn short_error(e: &anyhow::Error) -> String {
     let msg = format!("{e:#}");
     if msg.contains("returned 429") {
         "Anthropic is rate-limiting usage checks; retrying".into()
-    } else if msg.contains("returned 401") || msg.contains("returned 403") {
-        "Signed out — add this account again".into()
-    } else if msg.contains("refresh") {
-        "Couldn't refresh the login".into()
+    } else if msg.contains(oauth::LOGIN_REFUSED)
+        || msg.contains("returned 401")
+        || msg.contains("returned 403")
+    {
+        SIGNED_OUT.into()
+    } else if msg.contains(oauth::RENEW_UNREACHABLE) {
+        RENEW_RETRYING.into()
     } else {
         "Couldn't read usage".into()
     }
@@ -1626,5 +1906,68 @@ impl crate::relay::Directory for Core {
 
     fn catalog(&self, p: Provider) -> Vec<ModelInfo> {
         Core::catalog(self, p)
+    }
+
+    fn session_account(&self, session_id: &str) -> Option<String> {
+        if self.routing.read().unwrap().session_pins.is_empty() {
+            return None;
+        }
+        let pid = self.session_pid(session_id)?;
+        self.routing
+            .read()
+            .unwrap()
+            .session_pins
+            .get(&pid)
+            .map(|p| p.account.clone())
+    }
+
+    fn account_token<'a>(
+        &'a self,
+        account: &'a str,
+    ) -> crate::relay::BoxFuture<'a, Result<(String, Option<String>)>> {
+        Box::pin(async move {
+            let found = self
+                .account(account)
+                .ok_or_else(|| anyhow!("that account is no longer in Clyde"))?;
+            let token = self.valid_bearer(account).await.map_err(|e| {
+                if oauth::login_refused(&e) {
+                    anyhow!("its saved login no longer works: sign in to it again in Clyde")
+                } else {
+                    e.context("its login couldn't be renewed just now")
+                }
+            })?;
+            let uuid = claude_sync::login_identity(&found).map(|(u, _)| u);
+            Ok((token, uuid))
+        })
+    }
+
+    fn anthropic_upstream(&self) -> String {
+        upstream()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tells_a_lost_login_from_a_passing_failure() {
+        let refused = anyhow!(
+            "{} (400 Bad Request): {{\"error\":\"invalid_grant\"}}",
+            oauth::LOGIN_REFUSED
+        );
+        assert_eq!(short_error(&refused), SIGNED_OUT);
+        let offline = anyhow::Error::msg("dns error").context(oauth::RENEW_UNREACHABLE);
+        assert_eq!(short_error(&offline), RENEW_RETRYING);
+        assert_eq!(
+            short_error(&anyhow!("usage endpoint returned 401")),
+            SIGNED_OUT
+        );
+        assert_eq!(
+            short_error(&anyhow!("usage endpoint returned 429")),
+            "Anthropic is rate-limiting usage checks; retrying"
+        );
+        assert!(!oauth::login_refused(&offline));
+        assert!(oauth::login_refused(&refused.context("renewing")));
     }
 }

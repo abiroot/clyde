@@ -63,6 +63,15 @@ runs immediately, and running sessions follow within ~30 seconds (Claude Code
 re-reads the keychain on a short cache). Clyde tells you when a switch happened
 while sessions were running.
 
+Since Claude Code 2.1.341 a session can stop after its account changes and ask
+which account to use ("This session belongs to another account"). Clyde
+answers that for you, so sessions keep going: Settings → Sessions → **Keep
+running sessions going after a switch** (on by default). It sets
+`CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` in `~/.claude/settings.json` and approves
+moves between your Clyde accounts in `~/.claude.json` (`approvedAccountMoves`),
+the same record Claude Code keeps when you pick "switch without asking from now
+on".
+
 **Chrome is the exception.** Claude Code and the Claude-in-Chrome extension find
 each other through a rendezvous keyed on account, so `/chrome` only works while
 the browser is signed into the *same* claude.ai account that's active. Switching
@@ -174,10 +183,19 @@ priority list last; Refuseless starts excluded, since it costs money per token.
   512K or 1M tokens. Every request resends the whole conversation, so a bigger
   size costs more per turn on a pay-per-token provider. `/model` shows it next
   to each model's window.
-- **Per folder and per session.** The **Sessions** page lists running sessions;
-  pin a folder to Claude, Kimi or Refuseless and every session there follows
+- **Per folder and per session.** The **Sessions** page lists running sessions.
+  Each one's menu has two parts. **This session**: follow Clyde, or stay on one
+  of your Claude accounts whatever Clyde's choice and auto-switch do; the other
+  sessions in its folder aren't affected. **Every session in this folder**:
+  pin the folder to Claude, Kimi or Refuseless and every session there follows
   within seconds, whatever the global choice and whatever auto-switch does
   (`clyde --pin kimi` pins the folder you run it in; `--pin follow` undoes it).
+  A session kept on an account goes through Clyde's local relay: while it is,
+  the folder's sessions are pointed at the relay, which sends that session's
+  requests with the chosen account's login and the others' exactly as they
+  came. If Clyde quits, the session goes back to the active account until
+  Clyde is running again; while Clyde's choice is a provider, the other
+  sessions in that folder stay on Claude.
   To start one session on a target, run `claude-kimi`, `claude-refuseless` or
   `claude-anthropic` (installed from the Sessions page), or
   `claude --settings ~/.claude/clyde/<target>.json` — this works inside cmux too.

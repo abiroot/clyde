@@ -72,6 +72,104 @@ pub fn local_settings_path(folder: &Path) -> PathBuf {
     folder.join(".claude").join("settings.local.json")
 }
 
+// ---- Claude Code's login renewal lock ---------------------------------------
+
+/// Claude Code's lock around renewing its login: a directory
+/// (`<config>/.oauth_refresh.lock`, proper-lockfile style, stale after 60 s).
+/// Under it a session re-reads the keychain, renews only if the token there is
+/// still the one it holds, and saves only if the keychain still holds the token
+/// it renewed (read from Claude Code 2.1.337).
+///
+/// Clyde holds it while it renews or replaces the login Claude Code uses, so
+/// a running session never sends the same refresh token at the same moment.
+/// Refresh tokens are single use: of two renewals racing, one is refused, and a
+/// session that loses can clear the login from the keychain.
+pub struct LoginLock(PathBuf);
+
+impl Drop for LoginLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+const LOGIN_LOCK_STALE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Take [`LoginLock`], waiting up to ~10 s for a session that holds it.
+/// `None` when it can't be had (no `~/.claude`, or held all along): the caller
+/// goes ahead without it, as before.
+pub async fn lock_login() -> Option<LoginLock> {
+    let path = claude_dir().ok()?.join(".oauth_refresh.lock");
+    lock_dir(&path, 20, std::time::Duration::from_millis(500)).await
+}
+
+async fn lock_dir(path: &Path, tries: u32, wait: std::time::Duration) -> Option<LoginLock> {
+    let mut waits = 0;
+    loop {
+        match std::fs::create_dir(path) {
+            Ok(()) => return Some(LoginLock(path.to_path_buf())),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let stale = std::fs::metadata(path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > LOGIN_LOCK_STALE);
+                // Its holder died; proper-lockfile takes these over too.
+                if stale && std::fs::remove_dir(path).is_ok() {
+                    continue;
+                }
+                if waits >= tries {
+                    tracing::debug!("Claude Code's login lock stayed busy; going ahead without it");
+                    return None;
+                }
+                waits += 1;
+                tokio::time::sleep(wait).await;
+            }
+            Err(e) => {
+                tracing::debug!("couldn't take Claude Code's login lock: {e}");
+                return None;
+            }
+        }
+    }
+}
+
+// ---- running sessions -------------------------------------------------------
+
+/// Session id → process id for every Claude Code session on the default
+/// config, from the records it keeps in `~/.claude/sessions/<pid>.json`. The
+/// id is the one each request carries in `x-claude-code-session-id` (verified
+/// on 2.1.346), and it follows `/clear` and `/resume` within the same process.
+pub fn session_pids() -> std::collections::HashMap<String, u32> {
+    match claude_dir() {
+        Ok(d) => session_pids_in(&d.join("sessions")),
+        Err(_) => std::collections::HashMap::new(),
+    }
+}
+
+fn session_pids_in(dir: &Path) -> std::collections::HashMap<String, u32> {
+    let mut out = std::collections::HashMap::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(v) = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        else {
+            continue;
+        };
+        let pid = v.get("pid").and_then(Value::as_u64);
+        let id = v.get("sessionId").and_then(Value::as_str);
+        if let (Some(pid), Some(id)) = (pid, id) {
+            out.insert(id.to_string(), pid as u32);
+        }
+    }
+    out
+}
+
 // ---- keychain -------------------------------------------------------------
 
 /// Read the raw `Claude Code-credentials` secret, if present.
@@ -340,6 +438,15 @@ pub fn activate(account: &Account) -> Result<()> {
     {
         oauth.insert("isMax".into(), json!(is_max));
     }
+    // Claude Code 2.1.34x keeps the login's identity beside its tokens and
+    // trusts it over `.claude.json` when the two differ, so write this
+    // account's — never the outgoing one's.
+    if let Some((uuid, org)) = login_identity(account) {
+        oauth.insert("accountUuid".into(), json!(uuid));
+        if !org.is_empty() {
+            oauth.insert("organizationUuid".into(), json!(org));
+        }
+    }
     root.insert("claudeAiOauth".into(), Value::Object(oauth));
 
     let secret = serde_json::to_string(&Value::Object(root))?;
@@ -463,6 +570,17 @@ pub fn read_active_identity_email() -> Option<String> {
 /// value the Chrome extension keys its bridge connection on.
 pub fn read_active_identity_uuid() -> Option<String> {
     identity_field("accountUuid")
+}
+
+/// The account the keychain login itself names (`claudeAiOauth.accountUuid`,
+/// written by Claude Code 2.1.341+ and Clyde 1.4.1+). Unlike the config's
+/// `oauthAccount`, it travels with the tokens, so it can't disagree with them.
+pub fn read_active_login_uuid() -> Option<String> {
+    let v: Value = serde_json::from_str(&read_secret()?).ok()?;
+    v.pointer("/claudeAiOauth/accountUuid")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
 }
 
 fn identity_field(key: &str) -> Option<String> {
@@ -640,6 +758,116 @@ pub fn set_global_flag(key: &str, value: bool) -> Result<()> {
         set(&legacy)?;
     }
     Ok(())
+}
+
+// ---- sessions following a switch -------------------------------------------
+//
+// Claude Code records which login a session started on (a `session-owner`
+// transcript row). Since 2.1.341, behind the server-side flag
+// `tengu_serene_hammock`, a session whose login has changed sends nothing and
+// asks which account to use ("This session belongs to another account, so
+// nothing was sent"). After a Clyde switch every running session stopped there
+// until someone answered it. Two levers, both Claude Code's own:
+// - `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG` turns the dialog off. A session reads
+//   it when it first checks its owner and then keeps that answer, so it reaches
+//   sessions started after it is set (and provider switches, which can't be
+//   remembered).
+// - `approvedAccountMoves` in the global config is what the dialog's "switch
+//   without asking from now on" writes, one key per direction
+//   (`login:<account>:<org>>login:<account>:<org>`). It is checked on every
+//   request, so it also reaches sessions that were already running.
+
+/// Settings env var that switches Claude Code's session-owner dialog off.
+pub const ACCOUNT_DIALOG_ENV: &str = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG";
+
+/// Set (`on`) or remove the dialog switch in `settings.json`'s env. Reports
+/// whether the file changed.
+pub fn set_account_dialog_off(on: bool) -> Result<bool> {
+    edit_settings_env(|env| {
+        if on {
+            set_pairs(env, &[(ACCOUNT_DIALOG_ENV, "1".to_string())])
+        } else {
+            env.remove(ACCOUNT_DIALOG_ENV).is_some()
+        }
+    })
+}
+
+/// An account's login as Claude Code's session-owner records name it:
+/// `(accountUuid, organizationUuid)`. `None` until Clyde knows the account's uuid.
+pub fn login_identity(account: &Account) -> Option<(String, String)> {
+    let meta = account.oauth_account.as_ref()?;
+    let uuid = meta
+        .get("accountUuid")?
+        .as_str()
+        .filter(|s| !s.is_empty())?;
+    let org = meta
+        .get("organizationUuid")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    Some((uuid.to_string(), org.to_string()))
+}
+
+/// The `approvedAccountMoves` key for a session started on `from` continuing
+/// on `to` (Claude Code's own format).
+fn move_key(from: &(String, String), to: &(String, String)) -> String {
+    format!("login:{}:{}>login:{}:{}", from.0, from.1, to.0, to.1)
+}
+
+/// Approve every move between these logins, both directions, in Claude Code's
+/// global config. Only adds missing keys, never removes one, and writes only
+/// when something was missing. Reports whether it wrote.
+pub fn approve_account_moves(logins: &[(String, String)]) -> Result<bool> {
+    let approve = |path: &Path| -> Result<bool> {
+        let mut root = read_json_object(path)?;
+        if !approve_moves_in(&mut root, logins) {
+            return Ok(false);
+        }
+        write_json_atomic(path, &root)?;
+        Ok(true)
+    };
+    let main = claude_json_path()?;
+    let wrote = approve(&main)?;
+    let legacy = legacy_claude_json_path()?;
+    if legacy.exists() && legacy != main {
+        approve(&legacy)?;
+    }
+    Ok(wrote)
+}
+
+fn approve_moves_in(root: &mut Map<String, Value>, logins: &[(String, String)]) -> bool {
+    let mut unique: Vec<&(String, String)> = Vec::new();
+    for l in logins {
+        if !unique.contains(&l) {
+            unique.push(l);
+        }
+    }
+    let wanted: Vec<String> = unique
+        .iter()
+        .flat_map(|from| {
+            unique
+                .iter()
+                .filter(move |to| to != &from)
+                .map(move |to| move_key(from, to))
+        })
+        .collect();
+    let moves = root
+        .entry("approvedAccountMoves")
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !moves.is_object() {
+        *moves = Value::Object(Map::new());
+    }
+    let moves = moves.as_object_mut().expect("ensured object above");
+    let mut changed = false;
+    for key in wanted {
+        if moves.get(&key) != Some(&Value::Bool(true)) {
+            moves.insert(key, Value::Bool(true));
+            changed = true;
+        }
+    }
+    if moves.is_empty() {
+        root.remove("approvedAccountMoves");
+    }
+    changed
 }
 
 fn update_claude_json(account: &Account) -> Result<()> {
@@ -931,5 +1159,107 @@ mod tests {
             "https://corp.proxy.example"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn account_with_identity(uuid: &str, org: Option<&str>) -> Account {
+        let mut a = account_with_email("x@example.com");
+        let mut meta = json!({"accountUuid": uuid, "emailAddress": "x@example.com"});
+        if let Some(org) = org {
+            meta["organizationUuid"] = json!(org);
+        }
+        a.oauth_account = Some(meta);
+        a
+    }
+
+    #[test]
+    fn login_identity_needs_an_account_uuid() {
+        assert_eq!(login_identity(&account_with_email("x@example.com")), None);
+        assert_eq!(
+            login_identity(&account_with_identity("u1", Some("o1"))),
+            Some(("u1".into(), "o1".into()))
+        );
+        // Claude Code writes a missing organization as "".
+        assert_eq!(
+            login_identity(&account_with_identity("u1", None)),
+            Some(("u1".into(), String::new()))
+        );
+    }
+
+    #[test]
+    fn approves_every_move_both_ways_in_claude_codes_format() {
+        let a = ("ua".to_string(), "oa".to_string());
+        let b = ("ub".to_string(), "ob".to_string());
+        let c = ("uc".to_string(), String::new());
+        let mut root = Map::new();
+        root.insert(
+            "approvedAccountMoves".into(),
+            json!({"login:x:y>login:z:w": true}),
+        );
+        root.insert("projects".into(), json!({"/p": {}}));
+        assert!(approve_moves_in(
+            &mut root,
+            &[a.clone(), b.clone(), c.clone(), a.clone()]
+        ));
+        let moves = root["approvedAccountMoves"].as_object().unwrap();
+        // 3 logins → 6 directed moves, plus the user's own key, kept.
+        assert_eq!(moves.len(), 7);
+        assert_eq!(moves["login:ua:oa>login:ub:ob"], json!(true));
+        assert_eq!(moves["login:ub:ob>login:ua:oa"], json!(true));
+        assert_eq!(moves["login:uc:>login:ua:oa"], json!(true));
+        assert_eq!(moves["login:x:y>login:z:w"], json!(true));
+        assert!(!moves.contains_key("login:ua:oa>login:ua:oa"));
+        assert!(root.contains_key("projects"));
+        // Idempotent: nothing missing → no write.
+        assert!(!approve_moves_in(&mut root, &[a, b, c]));
+    }
+
+    #[test]
+    fn a_single_login_approves_nothing_and_adds_no_key() {
+        let mut root = Map::new();
+        assert!(!approve_moves_in(&mut root, &[("ua".into(), "oa".into())]));
+        assert!(!root.contains_key("approvedAccountMoves"));
+    }
+
+    #[tokio::test]
+    async fn the_login_lock_is_claude_codes_directory_lock() {
+        let path = tmp("lock").join(".oauth_refresh.lock");
+        let _ = std::fs::remove_dir(&path);
+        let wait = std::time::Duration::from_millis(1);
+        let held = lock_dir(&path, 1, wait).await.expect("a free lock");
+        assert!(path.is_dir());
+        assert!(
+            lock_dir(&path, 3, wait).await.is_none(),
+            "held by someone else"
+        );
+        drop(held);
+        assert!(!path.exists(), "released");
+
+        // A holder that died long ago: taken over, as proper-lockfile does.
+        std::fs::create_dir(&path).unwrap();
+        let ok = Command::new("touch")
+            .args(["-t", "202001010000"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        assert!(lock_dir(&path, 1, wait).await.is_some());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn reads_which_process_each_session_id_belongs_to() {
+        let d = tmp("sessions");
+        std::fs::write(
+            d.join("123.json"),
+            r#"{"pid":123,"sessionId":"s-1","cwd":"/x"}"#,
+        )
+        .unwrap();
+        std::fs::write(d.join("456.json"), r#"{"pid":456,"sessionId":"s-2"}"#).unwrap();
+        std::fs::write(d.join("456.abc.key"), "x").unwrap();
+        std::fs::write(d.join("789.json"), "not json").unwrap();
+        let m = session_pids_in(&d);
+        assert_eq!(m.get("s-1"), Some(&123));
+        assert_eq!(m.get("s-2"), Some(&456));
+        assert_eq!(m.len(), 2);
     }
 }

@@ -419,7 +419,19 @@ pub const ENV_KEYS: &[&str] = &[
     "CLAUDE_CODE_MODEL_CAPABILITIES",
     "CLAUDE_CODE_ATTRIBUTION_HEADER",
     "CLAUDE_CODE_DISABLE_1M_CONTEXT",
+    ASSUME_FIRST_PARTY,
 ];
+
+/// Claude Code's own switch for treating `ANTHROPIC_BASE_URL` as Anthropic
+/// itself: with it, a session sent through Clyde's relay to Anthropic keeps
+/// every first-party feature (tool search, extended cache, the full beta set;
+/// verified on 2.1.346, which only drops its `thread` and `data_flow`
+/// bookkeeping fields). Set only for folders routed by session (see
+/// [`crate::routing::route_folder_sessions`]); blank everywhere else, so a
+/// session moved on to a provider stops treating it as Anthropic. Internal to
+/// Claude Code: if it goes away, routed sessions fall back to its plain
+/// custom-endpoint mode, which still works.
+pub const ASSUME_FIRST_PARTY: &str = "_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL";
 
 /// Where long conversations compact unless the user picks otherwise. Every
 /// request resends the whole conversation and Refuseless bills it, so the
@@ -815,6 +827,11 @@ mod tests {
             compact_at: DEFAULT_COMPACT_AT,
         }));
         assert_eq!(routed_provider(&on), Some(Provider::Kimi));
+        assert_eq!(
+            on[ASSUME_FIRST_PARTY],
+            json!(""),
+            "a provider isn't Anthropic"
+        );
         assert!(crate::relay::provider_of(on["ANTHROPIC_BASE_URL"].as_str().unwrap()).is_some());
         assert_eq!(on["ANTHROPIC_DEFAULT_OPUS_MODEL"], json!("k3.1-pro"));
         assert_eq!(on["ANTHROPIC_DEFAULT_OPUS_MODEL_NAME"], json!("K3.1 Pro"));

@@ -170,10 +170,18 @@ pub fn get_history(
 }
 
 #[tauri::command]
-pub async fn list_sessions() -> Vec<crate::sessions::Session> {
-    tauri::async_runtime::spawn_blocking(crate::sessions::list)
-        .await
-        .unwrap_or_default()
+pub async fn list_sessions(
+    core: State<'_, SharedCore>,
+) -> Result<Vec<crate::sessions::Session>, ()> {
+    let core = core.inner().clone();
+    Ok(tauri::async_runtime::spawn_blocking(move || {
+        let sessions = crate::sessions::list();
+        // While the page is open: a session that ended lets its folder go.
+        core.prune_session_pins(&sessions);
+        sessions
+    })
+    .await
+    .unwrap_or_default())
 }
 
 #[tauri::command]
@@ -279,11 +287,14 @@ pub struct RoutingView {
     pub commands_installed: bool,
     /// Where each launch pin's `--settings` file is.
     pub launch_files: std::collections::BTreeMap<Target, String>,
+    /// Running session (pid) → the Claude account it's kept on.
+    pub session_accounts: std::collections::BTreeMap<u32, String>,
 }
 
 fn routing_view(core: &SharedCore) -> RoutingView {
     RoutingView {
         folder_pins: core.folder_pins(),
+        session_accounts: core.session_accounts(),
         commands_installed: routing::commands_installed(),
         launch_files: Target::ALL
             .into_iter()
@@ -314,6 +325,23 @@ pub fn set_folder_pin(
     core.set_folder_pin(&folder, target)
         .map_err(|e| format!("{e:#}"))?;
     Ok(routing_view(core.inner()))
+}
+
+/// Keep one running session on a Claude account (`None`: follow again).
+#[tauri::command]
+pub async fn set_session_account(
+    core: State<'_, SharedCore>,
+    pid: u32,
+    account: Option<String>,
+) -> CmdResult<RoutingView> {
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        core.set_session_account(pid, account.as_deref().filter(|a| !a.is_empty()))
+            .map_err(|e| format!("{e:#}"))?;
+        Ok(routing_view(&core))
+    })
+    .await
+    .map_err(|e| format!("{e}"))?
 }
 
 /// Install the `claude-anthropic` / `claude-kimi` / `claude-refuseless`

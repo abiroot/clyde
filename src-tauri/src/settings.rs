@@ -30,6 +30,11 @@ pub struct Settings {
     pub auto_switch: AutoSwitchSettings,
     /// Look for new Clyde versions at launch and every few hours.
     pub check_updates: bool,
+    /// Keep running `claude` sessions going after a switch. Claude Code 2.1.341+
+    /// otherwise stops a session whose account changed and asks which account
+    /// to use; Clyde turns that question off and pre-answers it for its own
+    /// accounts (see `claude_sync::approve_account_moves`).
+    pub sessions_follow_switch: bool,
 }
 
 impl Default for Settings {
@@ -43,6 +48,7 @@ impl Default for Settings {
             shortcut: SHORTCUT_CHOICES[0].to_string(),
             auto_switch: AutoSwitchSettings::default(),
             check_updates: true,
+            sessions_follow_switch: true,
         }
     }
 }
@@ -95,6 +101,7 @@ mod tests {
         assert!(s.menubar_readout);
         assert!(!s.auto_switch.enabled);
         assert!(s.check_updates);
+        assert!(s.sessions_follow_switch);
     }
 
     #[test]

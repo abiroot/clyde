@@ -34,8 +34,18 @@
 //! The relay also holds the keys: settings files get a placeholder token and the
 //! relay adds the real one, so keys never sit in a plaintext file.
 //!
+//! **Sessions kept on an account.** `/anthropic/…` goes to Anthropic itself.
+//! A folder where a session is kept on a chosen Claude account points there
+//! (see [`crate::routing::route_folder_sessions`]); every request carries its
+//! session's id (`x-claude-code-session-id`), so the relay sends that
+//! session's requests with the chosen account's token, and everyone else's
+//! untouched with their own. Claude Code sends only Messages requests to the
+//! base URL (verified on 2.1.346); its profile, usage and other calls go to
+//! Anthropic directly as before.
+//!
 //! Paths: `/<provider>/…` uses the provider's chosen model for foreign names;
-//! `/<provider>/@<model>/…` uses `<model>` (a pinned session's).
+//! `/<provider>/@<model>/…` uses `<model>` (a pinned session's);
+//! `/anthropic/…` is Anthropic, by session.
 //!
 //! Deliberately small: HTTP/1.1, one request per connection, `127.0.0.1` only.
 
@@ -80,6 +90,11 @@ pub fn provider_of(url: &str) -> Option<Provider> {
     Provider::from_id(path.split('/').next()?)
 }
 
+/// Where a folder routed by session points Claude Code.
+pub fn anthropic_url() -> String {
+    format!("http://127.0.0.1:{}/anthropic/", port())
+}
+
 /// The token settings files carry; the relay swaps in the real key.
 pub const PLACEHOLDER_TOKEN: &str = "clyde-relay";
 
@@ -99,12 +114,24 @@ const SUPPORTED_BLOCKS: &[&str] = &[
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
 /// What the relay needs to know from Clyde, read fresh for every request.
 pub trait Directory: Send + Sync {
     fn key(&self, p: Provider) -> Option<String>;
     /// The provider's chosen model.
     fn selected(&self, p: Provider) -> String;
     fn catalog(&self, p: Provider) -> Vec<ModelInfo>;
+    /// The Claude account a session (by the id its requests carry) is kept
+    /// on, if any.
+    fn session_account(&self, session_id: &str) -> Option<String>;
+    /// A valid access token for a Claude account, and the account's uuid.
+    fn account_token<'a>(
+        &'a self,
+        account: &'a str,
+    ) -> BoxFuture<'a, Result<(String, Option<String>)>>;
+    /// Anthropic's API.
+    fn anthropic_upstream(&self) -> String;
 }
 
 /// Start listening. Fails if the port is taken (e.g. another Clyde).
@@ -159,6 +186,10 @@ async fn serve(mut stream: TcpStream, http: &reqwest::Client, dir: &dyn Director
             return Err(e);
         }
     };
+    if let Some(rest) = req.path.strip_prefix("/anthropic/") {
+        let rest = format!("/{rest}");
+        return serve_anthropic(&mut stream, http, dir, req, rest).await;
+    }
     let Some((provider, pinned, rest)) = split_path(&req.path) else {
         return respond_error(&mut stream, 404, "not a relay path").await;
     };
@@ -210,8 +241,102 @@ async fn serve(mut stream: TcpStream, http: &reqwest::Client, dir: &dyn Director
         }
         up = up.header(k, v);
     }
-    let mut resp = up.bearer_auth(&key).body(body).send().await?;
+    let resp = up.bearer_auth(&key).body(body).send().await?;
+    stream_back(&mut stream, resp).await
+}
 
+/// `/anthropic/…`: to Anthropic, with the token of the account the request's
+/// session is kept on, or as it came for any other session.
+async fn serve_anthropic(
+    stream: &mut TcpStream,
+    http: &reqwest::Client,
+    dir: &dyn Directory,
+    req: Request,
+    rest: String,
+) -> Result<()> {
+    let session = req
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("x-claude-code-session-id"))
+        .map(|(_, v)| v.as_str());
+    let account = session.and_then(|s| dir.session_account(s));
+
+    let mut body = req.body;
+    let mut bearer = None;
+    if let Some(account) = &account {
+        match dir.account_token(account).await {
+            Ok((token, uuid)) => {
+                if let Some(b) = uuid
+                    .filter(|_| rest.starts_with("/v1/messages"))
+                    .and_then(|u| with_account_uuid(&body, &u))
+                {
+                    body = b;
+                }
+                bearer = Some(token);
+            }
+            Err(e) => {
+                tracing::warn!("relay: no usable login for {account}: {e:#}");
+                // A 5xx, not a 401: Claude Code retries it (a passing failure
+                // may clear) and doesn't take it as its own login failing.
+                let msg = format!("this session is kept on {account} in Clyde, and {e:#}");
+                return respond_error(stream, 503, &msg).await;
+            }
+        }
+    }
+
+    let method = reqwest::Method::from_bytes(req.method.as_bytes())?;
+    let url = format!("{}{rest}", dir.anthropic_upstream().trim_end_matches('/'));
+    let mut up = http.request(method, url);
+    let mut saw_oauth_beta = false;
+    for (k, v) in &req.headers {
+        let lk = k.to_ascii_lowercase();
+        if matches!(
+            lk.as_str(),
+            "host" | "content-length" | "connection" | "accept-encoding"
+        ) {
+            continue;
+        }
+        if bearer.is_some() && matches!(lk.as_str(), "authorization" | "x-api-key") {
+            continue;
+        }
+        if lk == "anthropic-beta" && v.contains(OAUTH_BETA) {
+            saw_oauth_beta = true;
+        }
+        up = up.header(k, v);
+    }
+    if let Some(token) = &bearer {
+        up = up.bearer_auth(token);
+        if !saw_oauth_beta {
+            up = up.header("anthropic-beta", OAUTH_BETA);
+        }
+    }
+    let resp = up.body(body).send().await?;
+    stream_back(stream, resp).await
+}
+
+/// The beta header Anthropic wants with a Claude login's token.
+const OAUTH_BETA: &str = "oauth-2025-04-20";
+
+/// A Messages request's `metadata.user_id` (a JSON string) names the
+/// keychain's account; for a session kept on another account it names that
+/// one, so the request is consistent with the token it's sent with. `None`
+/// when there's nothing to change.
+fn with_account_uuid(body: &[u8], uuid: &str) -> Option<Vec<u8>> {
+    let mut json: Value = serde_json::from_slice(body).ok()?;
+    let user_id = json.pointer("/metadata/user_id")?.as_str()?;
+    let mut inner: Value = serde_json::from_str(user_id).ok()?;
+    let slot = inner.get_mut("account_uuid")?;
+    if slot.as_str() == Some(uuid) {
+        return None;
+    }
+    *slot = json!(uuid);
+    json["metadata"]["user_id"] = json!(inner.to_string());
+    serde_json::to_vec(&json).ok()
+}
+
+/// Write an upstream answer back to Claude Code as it arrives (replies are
+/// server-sent events).
+async fn stream_back(stream: &mut TcpStream, mut resp: reqwest::Response) -> Result<()> {
     let status = resp.status();
     let mut head = format!(
         "HTTP/1.1 {} {}\r\n",
@@ -321,6 +446,7 @@ async fn respond_error(stream: &mut TcpStream, code: u16, msg: &str) -> Result<(
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     stream
@@ -779,5 +905,206 @@ mod tests {
         assert_eq!(req.path, "/kimi/v1/messages?beta=true");
         assert_eq!(req.body, br#"{"messages":[]}"#);
         assert!(req.headers.iter().any(|(k, _)| k == "X-Api-Key"));
+    }
+
+    #[test]
+    fn a_kept_session_names_its_own_account_in_the_metadata() {
+        let user_id = json!({"device_id": "d", "account_uuid": "keychain-acct", "session_id": "s"})
+            .to_string();
+        let body = serde_json::to_vec(
+            &json!({"model": "m", "metadata": {"user_id": user_id}, "messages": []}),
+        )
+        .unwrap();
+        let out = with_account_uuid(&body, "kept-acct").unwrap();
+        assert!(out.starts_with(br#"{"model":"m","metadata""#), "order kept");
+        let out: Value = serde_json::from_slice(&out).unwrap();
+        let inner: Value =
+            serde_json::from_str(out["metadata"]["user_id"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            inner,
+            json!({"device_id": "d", "account_uuid": "kept-acct", "session_id": "s"})
+        );
+        assert!(
+            with_account_uuid(&body, "keychain-acct").is_none(),
+            "nothing to change"
+        );
+        assert!(with_account_uuid(b"{}", "x").is_none());
+        assert!(with_account_uuid(b"not json", "x").is_none());
+    }
+
+    struct Accounts {
+        upstream: String,
+    }
+
+    impl Directory for Accounts {
+        fn key(&self, _: Provider) -> Option<String> {
+            None
+        }
+        fn selected(&self, _: Provider) -> String {
+            String::new()
+        }
+        fn catalog(&self, _: Provider) -> Vec<ModelInfo> {
+            Vec::new()
+        }
+        fn session_account(&self, session: &str) -> Option<String> {
+            match session {
+                "kept" => Some("acct-b".into()),
+                "dead" => Some("acct-dead".into()),
+                _ => None,
+            }
+        }
+        fn account_token<'a>(
+            &'a self,
+            account: &'a str,
+        ) -> BoxFuture<'a, Result<(String, Option<String>)>> {
+            Box::pin(async move {
+                match account {
+                    "acct-b" => Ok(("token-b".to_string(), Some("uuid-b".to_string()))),
+                    _ => Err(anyhow!("its saved login no longer works")),
+                }
+            })
+        }
+        fn anthropic_upstream(&self) -> String {
+            self.upstream.clone()
+        }
+    }
+
+    /// An upstream that answers one request and reports what it received.
+    async fn upstream_once() -> (String, tokio::task::JoinHandle<(String, Vec<u8>)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req = read_request(&mut s).await.unwrap();
+            let head: Vec<String> = req
+                .headers
+                .iter()
+                .map(|(k, v)| format!("{}: {v}", k.to_ascii_lowercase()))
+                .collect();
+            let body = br#"{"ok":true}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+                body.len()
+            );
+            s.write_all(reply.as_bytes()).await.unwrap();
+            s.write_all(body).await.unwrap();
+            (
+                format!("{} {}\n{}", req.method, req.path, head.join("\n")),
+                req.body,
+            )
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    /// Send one Messages request from `session` through the relay.
+    async fn through_relay(dir: &Accounts, session: &str, body: &[u8]) -> (u16, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let http = reqwest::Client::new();
+        let server = async {
+            let (s, _) = listener.accept().await.unwrap();
+            serve(s, &http, dir).await
+        };
+        let client = async {
+            let r = reqwest::Client::new()
+                .post(format!("http://{addr}/anthropic/v1/messages?beta=true"))
+                .header("authorization", "Bearer keychain-token")
+                .header(
+                    "anthropic-beta",
+                    "oauth-2025-04-20,context-management-2025-06-27",
+                )
+                .header("x-claude-code-session-id", session)
+                .body(body.to_vec())
+                .send()
+                .await
+                .unwrap();
+            (r.status().as_u16(), r.text().await.unwrap())
+        };
+        let (served, answer) = tokio::join!(server, client);
+        served.unwrap();
+        answer
+    }
+
+    #[tokio::test]
+    async fn sends_a_kept_session_with_its_account_and_others_as_they_came() {
+        let user_id = json!({"account_uuid": "uuid-a", "session_id": "x"}).to_string();
+        let body = serde_json::to_vec(&json!({"metadata": {"user_id": user_id}})).unwrap();
+
+        let (upstream, seen) = upstream_once().await;
+        let dir = Accounts { upstream };
+        assert_eq!(
+            through_relay(&dir, "kept", &body).await,
+            (200, r#"{"ok":true}"#.to_string())
+        );
+        let (head, sent) = seen.await.unwrap();
+        assert!(head.starts_with("POST /v1/messages?beta=true"), "{head}");
+        assert!(head.contains("authorization: Bearer token-b"), "{head}");
+        assert!(!head.contains("keychain-token"), "{head}");
+        assert!(head.contains("anthropic-beta: oauth-2025-04-20,context-management-2025-06-27"));
+        assert!(head.contains("x-claude-code-session-id: kept"));
+        let sent: Value = serde_json::from_slice(&sent).unwrap();
+        assert!(sent["metadata"]["user_id"]
+            .as_str()
+            .unwrap()
+            .contains("uuid-b"));
+
+        let (upstream, seen) = upstream_once().await;
+        let dir = Accounts { upstream };
+        assert_eq!(through_relay(&dir, "another", &body).await.0, 200);
+        let (head, sent) = seen.await.unwrap();
+        assert!(
+            head.contains("authorization: Bearer keychain-token"),
+            "{head}"
+        );
+        assert_eq!(sent, body, "untouched");
+    }
+
+    #[tokio::test]
+    async fn a_kept_session_whose_login_is_gone_gets_a_retryable_error() {
+        let dir = Accounts {
+            upstream: "http://127.0.0.1:9".into(),
+        };
+        let (status, text) = through_relay(&dir, "dead", b"{}").await;
+        assert_eq!(status, 503);
+        assert!(text.contains("kept on acct-dead in Clyde"), "{text}");
+        assert!(text.contains("no longer works"), "{text}");
+    }
+
+    /// For an end-to-end run against a real Claude Code: serves the relay on
+    /// `CLYDE_RELAY_PORT` for a few minutes, Anthropic at `CLYDE_UPSTREAM`;
+    /// sessions listed in `CLYDE_KEPT_FILE` are kept on an account whose token
+    /// and uuid are `CLYDE_KEPT_TOKEN` / `CLYDE_KEPT_UUID`.
+    #[tokio::test]
+    #[ignore]
+    async fn relay_for_an_end_to_end_run() {
+        struct Harness;
+        impl Directory for Harness {
+            fn key(&self, _: Provider) -> Option<String> {
+                None
+            }
+            fn selected(&self, _: Provider) -> String {
+                String::new()
+            }
+            fn catalog(&self, _: Provider) -> Vec<ModelInfo> {
+                Vec::new()
+            }
+            fn session_account(&self, session: &str) -> Option<String> {
+                let kept = std::fs::read_to_string(std::env::var("CLYDE_KEPT_FILE").ok()?).ok()?;
+                kept.lines().any(|l| l.trim() == session).then(|| "kept".to_string())
+            }
+            fn account_token<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(String, Option<String>)>> {
+                Box::pin(async {
+                    Ok((
+                        std::env::var("CLYDE_KEPT_TOKEN")?,
+                        std::env::var("CLYDE_KEPT_UUID").ok(),
+                    ))
+                })
+            }
+            fn anthropic_upstream(&self) -> String {
+                std::env::var("CLYDE_UPSTREAM").unwrap()
+            }
+        }
+        start(reqwest::Client::new(), Arc::new(Harness)).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(240)).await;
     }
 }

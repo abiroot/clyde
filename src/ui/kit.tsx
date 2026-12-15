@@ -68,7 +68,7 @@ export function LimitRow({ label, percent, resetsAt, severity, forecast, large =
 /** The account's saved login no longer works — switching to it would hand
  *  Claude Code a dead credential. */
 export function loginBroken(a: AccountView): boolean {
-  return !!a.usage_error && /refresh|Signed out/i.test(a.usage_error);
+  return !!a.usage_error && /Signed out/i.test(a.usage_error);
 }
 
 /** The highest percentage across an account's limits. */

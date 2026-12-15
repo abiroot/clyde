@@ -29,12 +29,7 @@ use commands::PendingLogins;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "clyde=info,warn".into()),
-        )
-        .try_init();
+    init_logging();
 
     let core = Core::new().expect("failed to initialize Clyde engine");
     let core_for_exit = core.clone();
@@ -113,6 +108,7 @@ pub fn run() {
             commands::set_provider_compact,
             commands::get_routing,
             commands::set_folder_pin,
+            commands::set_session_account,
             commands::install_commands,
             commands::rename_account,
             commands::remove_account,
@@ -132,6 +128,7 @@ pub fn run() {
                 tracing::info!("removed a stale Clyde proxy integration from settings.json");
             }
             core.detect_active();
+            core.sync_session_follow();
             core.cleanup_orphan_login_dirs();
 
             // The provider relay, then (wherever Claude Code is on a provider)
@@ -144,6 +141,9 @@ pub fn run() {
                     Err(e) => tracing::warn!("relay not started, using providers directly: {e:#}"),
                 }
             });
+            // Sessions kept on an account before a restart: route the ones
+            // still running again, let the others' folders go.
+            core.sync_session_routes();
             core.load_provider_keys();
             core.retry_vault_load();
             let args: Vec<String> = std::env::args().collect();
@@ -224,6 +224,39 @@ pub fn run() {
                 core_for_exit.on_exit();
             }
         });
+}
+
+/// Log to the terminal and to `~/Library/Logs/Clyde/clyde.log` (the previous
+/// run's past 5 MB moves to `clyde.old.log`). Nothing secret is ever logged:
+/// errors carry what Anthropic answered, never a token.
+fn init_logging() {
+    use tracing_subscriber::prelude::*;
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "clyde=info,warn".into());
+    let file = log_file().map(|f| {
+        tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(f))
+    });
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer())
+        .with(file)
+        .try_init();
+}
+
+fn log_file() -> Option<std::fs::File> {
+    let dir = std::path::PathBuf::from(std::env::var_os("HOME")?).join("Library/Logs/Clyde");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join("clyde.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 5 * 1024 * 1024) {
+        let _ = std::fs::rename(&path, dir.join("clyde.old.log"));
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
 }
 
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {

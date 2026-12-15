@@ -44,11 +44,13 @@ fn api_base() -> String {
     std::env::var("CLYDE_UPSTREAM").unwrap_or_else(|_| "https://api.anthropic.com".to_string())
 }
 
-// Exact scope set Claude Code requests for its subscription login (`U68` in the
-// binary, verified live). The order and full set matter: requesting a subset
-// against `claude.com/cai` makes the grant fail with "Invalid request format".
+// Exact scope set Claude Code requests for its subscription login, in its order
+// (captured from 2.1.346's `claude auth login --claudeai` with
+// `CLAUDE_CODE_FULL_SIGN_IN_LINK=1`, 2026-12-15; 2.1.3xx asked for the first six).
+// The order and full set matter: requesting a subset against `claude.com/cai`
+// makes the grant fail with "Invalid request format".
 const SCOPES: &str =
-    "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload";
+    "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins user:privacy_consents:write org:desktop_config";
 
 /// One in-flight PKCE login attempt. Hold onto `verifier` until the user pastes
 /// back the authorization code, then call [`exchange_code`].
@@ -180,6 +182,18 @@ pub async fn exchange_code(
 
 /// Use a refresh token to obtain a fresh access token. `fallback_scopes` is the
 /// credential's current scope list, preserved when the response omits `scope`.
+/// In a refresh error: Anthropic refused the saved login itself (spent or
+/// revoked refresh token). Only signing in again fixes it.
+pub const LOGIN_REFUSED: &str = "the saved login was refused";
+/// In a refresh error: the token service couldn't be reached or answered with
+/// a temporary failure. The next try may well work.
+pub const RENEW_UNREACHABLE: &str = "couldn't reach Anthropic to renew the login";
+
+/// Whether a refresh error means the saved login is gone for good.
+pub fn login_refused(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains(LOGIN_REFUSED)
+}
+
 pub async fn refresh(
     http: &reqwest::Client,
     refresh_token: &str,
@@ -196,15 +210,24 @@ pub async fn refresh(
         .json(&body)
         .send()
         .await
-        .context("sending refresh request")?;
+        .context(RENEW_UNREACHABLE)?;
 
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("token refresh failed ({status}): {text}"));
+        // 400/401/403 (`invalid_grant` and kin): this refresh token is spent or
+        // revoked, and no retry will change that. Anything else (429, 5xx) is
+        // the service having a moment.
+        if matches!(status.as_u16(), 400 | 401 | 403) {
+            return Err(anyhow!("{LOGIN_REFUSED} ({status}): {text}"));
+        }
+        return Err(anyhow!("{RENEW_UNREACHABLE}: it answered {status}: {text}"));
     }
 
-    let mut token: TokenResponse = resp.json().await.context("parsing refresh response")?;
+    let mut token: TokenResponse = resp
+        .json()
+        .await
+        .with_context(|| format!("{RENEW_UNREACHABLE}: unreadable answer"))?;
     // Some refresh responses omit a new refresh token; keep the old one.
     if token.refresh_token.is_empty() {
         token.refresh_token = refresh_token.to_string();
@@ -261,7 +284,7 @@ mod tests {
         );
         // Form-encoded scope: `+` separators and `%3A` colons (not raw `%20`/`:`).
         assert!(
-            u.contains("scope=org%3Acreate_api_key+user%3Aprofile+user%3Ainference+user%3Asessions%3Aclaude_code+user%3Amcp_servers+user%3Afile_upload"),
+            u.contains("scope=org%3Acreate_api_key+user%3Aprofile+user%3Ainference+user%3Asessions%3Aclaude_code+user%3Amcp_servers+user%3Afile_upload+user%3Aplugins+user%3Aprivacy_consents%3Awrite+org%3Adesktop_config&"),
             "scope wrongly encoded: {u}"
         );
         // Redirect URI fully percent-encoded.

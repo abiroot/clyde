@@ -60,6 +60,8 @@ export interface RoutingView {
   folder_pins: Record<string, Target>;
   commands_installed: boolean;
   launch_files: Partial<Record<Target, string>>;
+  /** Running session (pid) → the Claude account it's kept on. */
+  session_accounts: Record<number, string>;
 }
 
 /** When a limit runs out at the current pace. */
@@ -95,6 +97,8 @@ export interface Settings {
   shortcut: string;
   auto_switch: AutoSwitchSettings;
   check_updates: boolean;
+  /** Running `claude` sessions carry on after a switch instead of stopping to ask. */
+  sessions_follow_switch: boolean;
 }
 
 export interface AppSnapshot {

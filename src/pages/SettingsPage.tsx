@@ -144,6 +144,22 @@ export function SettingsPage() {
         </GroupRow>
       </Group>
 
+      <Group title="Sessions">
+        <GroupRow>
+          <span className="flex-1">
+            Keep running sessions going after a switch
+            <span className="n-dim block text-[11px]">
+              Off: Claude Code stops each running session after a switch and asks which account to use
+            </span>
+          </span>
+          <Toggle
+            label="Sessions follow a switch"
+            checked={s.sessions_follow_switch}
+            onChange={(v) => save({ sessions_follow_switch: v })}
+          />
+        </GroupRow>
+      </Group>
+
       <Group title="General">
         <GroupRow>
           <span className="flex-1">Open Clyde at login</span>

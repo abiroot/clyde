@@ -104,6 +104,20 @@ pub struct Prefs {
     pub folder_pins: BTreeMap<String, Target>,
     /// Where each provider's sessions compact, in tokens (unset: the default).
     pub compact_at: BTreeMap<Provider, u64>,
+    /// Running session (process id) → the Claude account it stays on,
+    /// whatever Clyde's choice. Dropped when the process ends.
+    pub session_pins: BTreeMap<u32, SessionPin>,
+}
+
+/// One running session kept on a chosen Claude account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPin {
+    pub account: String,
+    /// The folder the session runs in: where its routing lives.
+    pub folder: String,
+    /// When the process started (unix seconds, give or take a second), so a
+    /// later process that reuses the pid isn't taken for it.
+    pub started: u64,
 }
 
 impl Prefs {
@@ -401,6 +415,50 @@ pub fn pin_folder(folder: &Path, route: Option<&ProviderRoute>, relay_up: bool) 
                     root.remove("availableModels");
                 }
             }
+        }
+        Ok(*root != before)
+    })?;
+    Ok(())
+}
+
+/// The pins whose session ended: its pid isn't running, or now belongs to a
+/// process that started at another time (more than 5 s off; `ps` reports
+/// whole seconds). `running` is (pid, seconds it's been up); a pid whose
+/// uptime `ps` couldn't read keeps its pin rather than lose it on a guess.
+pub fn ended_session_pins(
+    pins: &BTreeMap<u32, SessionPin>,
+    running: &[(u32, Option<u64>)],
+    now: u64,
+) -> std::collections::BTreeSet<u32> {
+    pins.iter()
+        .filter(|(pid, pin)| match running.iter().find(|(p, _)| p == *pid) {
+            None => true,
+            Some((_, up)) => up.is_some_and(|up| now.saturating_sub(up).abs_diff(pin.started) > 5),
+        })
+        .map(|(pid, _)| *pid)
+        .collect()
+}
+
+/// Send every session in `folder` through Clyde's relay to Anthropic (live).
+/// The relay passes each request on with the account its session is on: the
+/// chosen one for a session kept on an account, the session's own login (the
+/// keychain's, as before) for the rest. A folder pinned to Claude stays on
+/// Claude: the provider keys are blanked here as for that pin.
+pub fn route_folder_sessions(folder: &Path, relay_url: &str) -> Result<()> {
+    let env: Vec<(&'static str, String)> = provider::env_off()
+        .into_iter()
+        .map(|(k, v)| match k {
+            "ANTHROPIC_BASE_URL" => (k, relay_url.to_string()),
+            provider::ASSUME_FIRST_PARTY => (k, "1".to_string()),
+            _ => (k, v),
+        })
+        .collect();
+    let path = claude_sync::local_settings_path(folder);
+    claude_sync::edit_settings_file(&path, |root| {
+        let before = root.clone();
+        claude_sync::edit_env(root, |e| claude_sync::set_pairs(e, &env))?;
+        if root.get("availableModels").is_some_and(is_our_allowlist) {
+            root.remove("availableModels");
         }
         Ok(*root != before)
     })?;
@@ -742,5 +800,75 @@ mod tests {
         assert_eq!(off["modelPicker"], mine, "the user's picker is back");
         assert!(!prefs.picker_set);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_routed_by_session_reaches_anthropic_through_the_relay_and_goes_back() {
+        let dir = std::env::temp_dir().join(format!("clyde_route_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        let file = claude_sync::local_settings_path(&dir);
+        std::fs::write(
+            &file,
+            r#"{"env":{"MY_VAR":"1"},"permissions":{"allow":["Bash(ls)"]}}"#,
+        )
+        .unwrap();
+        let read = || claude_sync::read_settings_file(&file);
+
+        route_folder_sessions(&dir, "http://127.0.0.1:47311/anthropic/").unwrap();
+        let root = read();
+        assert_eq!(
+            root["env"]["ANTHROPIC_BASE_URL"],
+            "http://127.0.0.1:47311/anthropic/"
+        );
+        assert_eq!(root["env"][provider::ASSUME_FIRST_PARTY], "1");
+        assert_eq!(
+            root["env"]["ANTHROPIC_AUTH_TOKEN"], "",
+            "a provider's token is blanked"
+        );
+        assert_eq!(root["env"]["MY_VAR"], "1");
+        assert_eq!(
+            provider::routed_provider(root["env"].as_object().unwrap()),
+            None
+        );
+
+        // Pinned to Claude: both blank, which reaches the running sessions.
+        pin_folder(&dir, None, true).unwrap();
+        let root = read();
+        assert_eq!(root["env"]["ANTHROPIC_BASE_URL"], "");
+        assert_eq!(root["env"][provider::ASSUME_FIRST_PARTY], "");
+
+        // Let go entirely: Clyde's keys leave, the user's own stay.
+        route_folder_sessions(&dir, "http://127.0.0.1:47311/anthropic/").unwrap();
+        unpin_folder(&dir).unwrap();
+        let root = read();
+        assert!(root["env"].get("ANTHROPIC_BASE_URL").is_none());
+        assert!(root["env"].get(provider::ASSUME_FIRST_PARTY).is_none());
+        assert_eq!(root["env"]["MY_VAR"], "1");
+        assert!(root.get("permissions").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_session_pin_ends_with_its_process() {
+        let pin = |started| SessionPin {
+            account: "a".into(),
+            folder: "/f".into(),
+            started,
+        };
+        let pins: BTreeMap<u32, SessionPin> = [
+            (10, pin(1000)),
+            (11, pin(1000)),
+            (12, pin(1000)),
+            (13, pin(1000)),
+        ]
+        .into();
+        // 10 is the same process; 11's pid now belongs to one started later;
+        // 12 is gone; `ps` couldn't read 13's uptime, so it keeps its pin.
+        let running = [(10, Some(1000)), (11, Some(400)), (13, None)];
+        assert_eq!(ended_session_pins(&pins, &running, 2000), [11, 12].into());
+        // `ps` reports whole seconds: a second or two off is the same process.
+        let one: BTreeMap<u32, SessionPin> = [(10, pin(1000))].into();
+        assert!(ended_session_pins(&one, &[(10, Some(998))], 2000).is_empty());
     }
 }

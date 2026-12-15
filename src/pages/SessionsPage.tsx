@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Copy, Check } from "lucide-react";
 import { api } from "../lib/api";
-import type { AppSnapshot, RoutingView, Session, Target } from "../lib/types";
+import type { AccountView, AppSnapshot, RoutingView, Session, Target } from "../lib/types";
 import { Group, GroupRow } from "../ui/kit";
 
 const TARGET_LABEL: Record<Target, string> = { claude: "Claude", kimi: "Kimi", refuseless: "Refuseless" };
@@ -11,8 +11,9 @@ const COMMAND: Record<Target, string> = {
   refuseless: "claude-refuseless",
 };
 
-/** Running `claude` sessions, refreshed every few seconds while visible, with
- *  per-folder pins and the commands that start a session on a set target. */
+/** Running `claude` sessions, refreshed every few seconds while visible: each
+ *  can be kept on a Claude account, each folder pinned for all its sessions,
+ *  and the commands that start a session on a set target. */
 export function SessionsPage({ snapshot }: { snapshot: AppSnapshot }) {
   const [sessions, setSessions] = useState<Session[] | null>(null);
   const [routing, setRouting] = useState<RoutingView | null>(null);
@@ -32,6 +33,7 @@ export function SessionsPage({ snapshot }: { snapshot: AppSnapshot }) {
   }, []);
 
   const connected = snapshot.accounts.filter((a) => a.provider !== "claude").map((a) => a.provider as Target);
+  const claudeAccounts = snapshot.accounts.filter((a) => a.provider === "claude");
   const targets: Target[] = ["claude", ...connected];
   const globalName =
     snapshot.accounts.find((a) => a.id === snapshot.active_id)?.provider === "claude"
@@ -47,6 +49,22 @@ export function SessionsPage({ snapshot }: { snapshot: AppSnapshot }) {
     setError(null);
     try {
       setRouting(await api.setFolderPin(folder, target === "" ? null : (target as Target)));
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  // One menu per session: its own account ("acct:<id>", "" to follow), or a
+  // choice for every session in its folder ("folder:<target>", "folder:").
+  const choose = async (s: Session, value: string) => {
+    setError(null);
+    try {
+      if (value.startsWith("folder:")) {
+        const t = value.slice("folder:".length);
+        setRouting(await api.setFolderPin(s.cwd!, t === "" ? null : (t as Target)));
+      } else {
+        setRouting(await api.setSessionAccount(s.pid, value.startsWith("acct:") ? value.slice("acct:".length) : null));
+      }
     } catch (e) {
       setError(String(e));
     }
@@ -82,7 +100,7 @@ export function SessionsPage({ snapshot }: { snapshot: AppSnapshot }) {
 
       <Group
         title={sessions ? `${sessions.length} running` : "Running"}
-        footer={`Unpinned sessions follow Clyde's choice (now ${globalName}), including automatic switches. A folder pin applies within seconds to every session in that folder and to new ones there; it lives in the folder's .claude/settings.local.json. Sessions started with their own CLAUDE_CONFIG_DIR keep their own login.`}
+        footer={`Sessions follow Clyde's choice (now ${globalName}), including automatic switches. Pick an account to keep one session on it, whatever Clyde's choice; the others in its folder aren't affected. A folder choice applies within seconds to every session in that folder and to new ones there (it lives in the folder's .claude/settings.local.json). Sessions started with their own CLAUDE_CONFIG_DIR keep their own login.`}
       >
         {!sessions ? (
           <GroupRow>
@@ -113,7 +131,14 @@ export function SessionsPage({ snapshot }: { snapshot: AppSnapshot }) {
                     </span>
                   ) : (
                     s.cwd && (
-                      <PinSelect value={pinned ?? ""} targets={targets} globalName={globalName} onChange={(t) => pin(s.cwd!, t)} />
+                      <SessionSelect
+                        value={routing?.session_accounts[s.pid] ? `acct:${routing.session_accounts[s.pid]}` : ""}
+                        folderPin={pinned}
+                        accounts={claudeAccounts}
+                        targets={targets}
+                        globalName={globalName}
+                        onChange={(v) => choose(s, v)}
+                      />
                     )
                   )}
                   <span className="n-dim w-16 text-right text-[12px] tabular-nums">{uptime(s.running_secs)}</span>
@@ -160,6 +185,53 @@ export function SessionsPage({ snapshot }: { snapshot: AppSnapshot }) {
         )}
       </Group>
     </div>
+  );
+}
+
+/** A session's menu: this session's own account, or a choice for its whole
+ *  folder, each group labelled so it's clear which one a pick changes. */
+function SessionSelect({
+  value,
+  folderPin,
+  accounts,
+  targets,
+  globalName,
+  onChange,
+}: {
+  value: string;
+  folderPin: Target | undefined;
+  accounts: AccountView[];
+  targets: Target[];
+  globalName: string;
+  onChange: (value: string) => void;
+}) {
+  // A folder sent to a provider takes all its sessions with it.
+  const folderOnProvider = folderPin !== undefined && folderPin !== "claude";
+  return (
+    <select
+      aria-label="Session runs on"
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      className="max-w-[190px] rounded-md border border-[var(--n-card-border)] bg-[var(--n-window)] px-2 py-0.5 text-[12px]"
+      title="Where this session runs"
+    >
+      <optgroup label="This session">
+        <option value="">{folderPin ? `Folder: ${TARGET_LABEL[folderPin]}` : `Follow Clyde (${globalName})`}</option>
+        {accounts.map((a) => (
+          <option key={a.id} value={`acct:${a.id}`} disabled={folderOnProvider}>
+            {a.label || a.email || a.id}
+          </option>
+        ))}
+      </optgroup>
+      <optgroup label="Every session in this folder">
+        <option value="folder:">Follow Clyde</option>
+        {targets.map((t) => (
+          <option key={t} value={`folder:${t}`}>
+            {TARGET_LABEL[t]}
+          </option>
+        ))}
+      </optgroup>
+    </select>
   );
 }
 
